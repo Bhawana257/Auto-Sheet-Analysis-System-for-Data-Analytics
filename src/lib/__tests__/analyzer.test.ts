@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as XLSX from "xlsx";
 import { cleanAndAnalyzeSheet, computeBreakdowns, parseSheetBuffer } from "../analyzer";
 
-describe("SheetPulse Deep Business Sheet Analyzer", () => {
+describe("Auto Sheet Analysis System", () => {
   it("cleans messy rows, removes duplicates, profiles columns, and builds insights", () => {
     const rawRows = [
       { Order_ID: "101", Category: "Electronics", Revenue: "₹ 10,000", Cost: "6,000", Date: "12/09/2026" },
@@ -26,23 +26,42 @@ describe("SheetPulse Deep Business Sheet Analyzer", () => {
     assert.ok(res.insights.length >= 2);
   });
 
-  it("parses Excel (.xlsx) and JSON buffers", () => {
-    const ws = XLSX.utils.json_to_sheet([
+  it("parses multi-sheet Excel (.xlsx) and JSON buffers", () => {
+    const ws1 = XLSX.utils.json_to_sheet([
       { Product: "Watch", Sales: 4000, Month: "2026-11-01" },
       { Product: "Shoes", Sales: 6000, Month: "2026-12-01" },
     ]);
+    const ws2 = XLSX.utils.json_to_sheet([{ Product: "Jacket", Sales: 9000, Month: "2026-12-15" }]);
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Sheet1");
+    XLSX.utils.book_append_sheet(wb, ws1, "Q4_Main");
+    XLSX.utils.book_append_sheet(wb, ws2, "Winter_Special");
     const xlsxBuf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" }) as Buffer;
 
-    const parsedXlsx = parseSheetBuffer("sales.xlsx", xlsxBuf);
-    assert.equal(parsedXlsx.length, 2);
-    assert.equal(parsedXlsx[0].Product, "Watch");
+    const parsed1 = parseSheetBuffer("sales.xlsx", xlsxBuf);
+    assert.equal(parsed1.sheetNames.length, 2);
+    assert.equal(parsed1.activeSheet, "Q4_Main");
+    assert.equal(parsed1.rows.length, 2);
+
+    const parsed2 = parseSheetBuffer("sales.xlsx", xlsxBuf, "Winter_Special");
+    assert.equal(parsed2.activeSheet, "Winter_Special");
+    assert.equal(parsed2.rows[0].Product, "Jacket");
 
     const jsonBuf = Buffer.from(JSON.stringify([{ Product: "Bag", Sales: 2500 }]));
     const parsedJson = parseSheetBuffer("sales.json", jsonBuf);
-    assert.equal(parsedJson.length, 1);
-    assert.equal(parsedJson[0].Sales, 2500);
+    assert.equal(parsedJson.rows.length, 1);
+    assert.equal(parsedJson.rows[0].Sales, 2500);
+  });
+
+  it("auto-detects MM/DD/YYYY vs DD/MM/YYYY and warns on mixed currencies", () => {
+    const res = cleanAndAnalyzeSheet("us_mixed.csv", [
+      { Category: "Hardware", Revenue: "$1,000", Date: "10/22/2026" },
+      { Category: "Software", Revenue: "₹2,000", Date: "11/05/2026" },
+    ]);
+
+    assert.equal(res.dateOrderUsed, "MDY");
+    assert.equal(res.cleanedRows[0].Date, "2026-10-22");
+    assert.equal(res.cleanedRows[1].Date, "2026-11-05");
+    assert.ok(res.insights.some((i) => i.title.includes("Mixed Currencies")));
   });
 
   it("recomputes breakdowns dynamically when axes change", () => {

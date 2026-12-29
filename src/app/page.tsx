@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import * as XLSX from "xlsx";
 import {
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   Download,
   FileSpreadsheet,
   Lightbulb,
+  RotateCcw,
   Search,
   Sparkles,
   TrendingUp,
@@ -18,9 +19,11 @@ import {
   cleanAndAnalyzeSheet,
   computeBreakdowns,
   parseSheetBuffer,
+  type DateOrderPreference,
   type SheetAnalysisResult,
 } from "@/lib/analyzer";
 import { SAMPLE_DATASETS } from "@/lib/samples";
+import { clearSavedAnalysis, loadLatestAnalysis, saveLatestAnalysis } from "@/lib/storage";
 import ChartsSection from "@/components/ChartsSection";
 import ColumnBreakdown from "@/components/ColumnBreakdown";
 
@@ -31,13 +34,22 @@ export default function HomePage() {
   const [dragOver, setDragOver] = useState(false);
   const [search, setSearch] = useState("");
   const [activeTab, setActiveTab] = useState<"charts" | "columns" | "data">("charts");
+  const [dateOrder, setDateOrder] = useState<DateOrderPreference>("auto");
 
   const [metric, setMetric] = useState<string | null>(null);
   const [secondaryMetric, setSecondaryMetric] = useState<string | null>(null);
   const [category, setCategory] = useState<string | null>(null);
   const [dateCol, setDateCol] = useState<string | null>(null);
 
-  function applyResult(res: SheetAnalysisResult) {
+  const lastFileRef = useRef<{ fileName: string; buffer: ArrayBuffer } | null>(null);
+
+  useEffect(() => {
+    loadLatestAnalysis().then((saved) => {
+      if (saved) applyResult(saved, false);
+    });
+  }, []);
+
+  function applyResult(res: SheetAnalysisResult, persist = true) {
     setAnalysis(res);
     setMetric(res.selectedMetric);
     setSecondaryMetric(res.selectedSecondaryMetric);
@@ -45,6 +57,43 @@ export default function HomePage() {
     setDateCol(res.selectedDate);
     setError(null);
     setSearch("");
+    if (persist) saveLatestAnalysis(res);
+  }
+
+  function runInWorker(
+    fileName: string,
+    buffer: ArrayBuffer,
+    targetSheet?: string,
+    order: DateOrderPreference = dateOrder
+  ): Promise<SheetAnalysisResult> {
+    return new Promise((resolve, reject) => {
+      if (typeof Worker !== "undefined") {
+        try {
+          const worker = new Worker(new URL("../workers/sheet.worker.ts", import.meta.url));
+          const copy = buffer.slice(0);
+          worker.onmessage = (e) => {
+            worker.terminate();
+            if (e.data.ok) resolve(e.data.result);
+            else reject(new Error(e.data.error));
+          };
+          worker.onerror = () => {
+            worker.terminate();
+            try {
+              const { rows, sheetNames, activeSheet } = parseSheetBuffer(fileName, buffer, targetSheet);
+              resolve(cleanAndAnalyzeSheet(fileName, rows, { dateOrder: order, sheetNames, activeSheet }));
+            } catch (fallbackErr) {
+              reject(fallbackErr);
+            }
+          };
+          worker.postMessage({ fileName, buffer: copy, targetSheet, dateOrder: order }, [copy]);
+          return;
+        } catch {
+          // Fallback below
+        }
+      }
+      const { rows, sheetNames, activeSheet } = parseSheetBuffer(fileName, buffer, targetSheet);
+      resolve(cleanAndAnalyzeSheet(fileName, rows, { dateOrder: order, sheetNames, activeSheet }));
+    });
   }
 
   async function handleFile(file: File) {
@@ -52,8 +101,8 @@ export default function HomePage() {
     setError(null);
     try {
       const buf = await file.arrayBuffer();
-      const rawRows = parseSheetBuffer(file.name, buf);
-      const res = cleanAndAnalyzeSheet(file.name, rawRows);
+      lastFileRef.current = { fileName: file.name, buffer: buf };
+      const res = await runInWorker(file.name, buf, undefined, dateOrder);
       applyResult(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not read this file.");
@@ -62,11 +111,56 @@ export default function HomePage() {
     }
   }
 
+  async function handleSheetSwitch(sheetName: string) {
+    if (!lastFileRef.current) return;
+    setLoading(true);
+    try {
+      const res = await runInWorker(
+        lastFileRef.current.fileName,
+        lastFileRef.current.buffer,
+        sheetName,
+        dateOrder
+      );
+      applyResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not switch sheet.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleDateOrderChange(nextOrder: DateOrderPreference) {
+    setDateOrder(nextOrder);
+    if (!lastFileRef.current || !analysis) return;
+    setLoading(true);
+    try {
+      const res = await runInWorker(
+        lastFileRef.current.fileName,
+        lastFileRef.current.buffer,
+        analysis.activeSheet,
+        nextOrder
+      );
+      applyResult(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not re-analyze date order.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
   function handleSample(sampleId: string) {
     const sample = SAMPLE_DATASETS.find((s) => s.id === sampleId);
     if (!sample) return;
-    const res = cleanAndAnalyzeSheet(sample.fileName, sample.rows);
+    lastFileRef.current = null;
+    const res = cleanAndAnalyzeSheet(sample.fileName, sample.rows, { dateOrder });
     applyResult(res);
+  }
+
+  async function handleReset() {
+    lastFileRef.current = null;
+    setAnalysis(null);
+    setError(null);
+    await clearSavedAnalysis();
   }
 
   function updateAxes(
@@ -88,7 +182,7 @@ export default function HomePage() {
       nextCat,
       nextDate
     );
-    setAnalysis({
+    const nextAnalysis: SheetAnalysisResult = {
       ...analysis,
       selectedMetric: nextMetric,
       selectedSecondaryMetric: nextSecondary,
@@ -98,7 +192,9 @@ export default function HomePage() {
       categoryBreakdown: updated.categoryBreakdown,
       topPerformers: updated.topPerformers,
       insights: [analysis.insights[0], ...updated.insights],
-    });
+    };
+    setAnalysis(nextAnalysis);
+    saveLatestAnalysis(nextAnalysis);
   }
 
   function exportCleanCsv() {
@@ -135,7 +231,6 @@ export default function HomePage() {
 
   return (
     <div className="min-h-screen bg-slate-50">
-      {/* Header */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">
@@ -168,13 +263,22 @@ export default function HomePage() {
               />
             </label>
             {analysis && (
-              <button
-                onClick={exportCleanCsv}
-                className="inline-flex items-center gap-2 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-sm font-semibold px-4 py-2 rounded-lg transition cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                <span>Export Clean Excel</span>
-              </button>
+              <>
+                <button
+                  onClick={exportCleanCsv}
+                  className="inline-flex items-center gap-2 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 text-sm font-semibold px-4 py-2 rounded-lg transition cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Export Clean Excel</span>
+                </button>
+                <button
+                  onClick={handleReset}
+                  className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-600 text-sm font-medium px-3 py-2 rounded-lg transition cursor-pointer"
+                >
+                  <RotateCcw className="w-4 h-4" />
+                  <span>New Sheet</span>
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -187,7 +291,6 @@ export default function HomePage() {
           </div>
         )}
 
-        {/* Empty State / Dropzone */}
         {!analysis ? (
           <div className="space-y-6">
             <div
@@ -213,7 +316,7 @@ export default function HomePage() {
                 Drop Your Business Sheet Here
               </h2>
               <p className="text-sm text-slate-500 max-w-lg mx-auto mb-6">
-                Supports Excel (.xlsx, .xls), CSV, TSV, and JSON. Automatically removes duplicates, cleans null values, detects every column type, builds interactive graphs, and extracts growth insights.
+                Supports multi-tab Excel (.xlsx, .xls), CSV, TSV, and JSON. Processes off the main thread in a Web Worker, auto-saves in your browser, detects date &amp; currency formats, and generates deep insights.
               </p>
               <label className="cursor-pointer inline-flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold px-6 py-3 rounded-xl shadow-sm transition">
                 <Upload className="w-4 h-4" />
@@ -231,7 +334,6 @@ export default function HomePage() {
               </label>
             </div>
 
-            {/* Sample Datasets */}
             <div>
               <div className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-3">
                 Or Try Instantly With a Sample Business Sheet
@@ -255,6 +357,41 @@ export default function HomePage() {
           </div>
         ) : (
           <>
+            {/* Workbook Tab & Date Format Controls */}
+            <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-xl px-4 py-3 shadow-sm">
+              <div className="flex items-center gap-3 flex-wrap text-xs">
+                <span className="font-semibold text-slate-700">File: {analysis.fileName}</span>
+                {analysis.sheetNames.length > 1 && (
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-slate-500">Workbook Tab:</span>
+                    <select
+                      value={analysis.activeSheet}
+                      onChange={(e) => handleSheetSwitch(e.target.value)}
+                      className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-800"
+                    >
+                      {analysis.sheetNames.map((s) => (
+                        <option key={s} value={s}>
+                          {s}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-slate-500">Date Format:</span>
+                <select
+                  value={dateOrder}
+                  onChange={(e) => handleDateOrderChange(e.target.value as DateOrderPreference)}
+                  className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-800"
+                >
+                  <option value="auto">Auto ({analysis.dateOrderUsed})</option>
+                  <option value="DMY">DD/MM/YYYY</option>
+                  <option value="MDY">MM/DD/YYYY</option>
+                </select>
+              </div>
+            </div>
+
             {/* Top Summary KPIs */}
             <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
               <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm">
@@ -267,7 +404,7 @@ export default function HomePage() {
               <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm">
                 <div className="text-xs font-medium text-slate-500">Columns Profiled</div>
                 <div className="text-2xl font-bold text-slate-900 mt-1">{analysis.columnCount}</div>
-                <div className="text-[11px] text-slate-400">{analysis.fileName}</div>
+                <div className="text-[11px] text-slate-400">{analysis.activeSheet}</div>
               </div>
               <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm">
                 <div className="text-xs font-medium text-slate-500">Duplicates Removed</div>
