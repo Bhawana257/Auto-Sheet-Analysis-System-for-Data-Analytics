@@ -1,6 +1,7 @@
 import * as XLSX from "xlsx";
 
 export type ColumnType = "numeric" | "date" | "category" | "text";
+export type DateOrderPreference = "auto" | "DMY" | "MDY";
 
 export interface NumericStats {
   sum: number;
@@ -23,6 +24,7 @@ export interface ColumnProfile {
   nonNullCount: number;
   nullCount: number;
   uniqueCount: number;
+  currenciesDetected?: string[];
   numericStats?: NumericStats;
   topValues?: CategoryValue[];
   minDate?: string;
@@ -52,6 +54,9 @@ export interface InsightItem {
 
 export interface SheetAnalysisResult {
   fileName: string;
+  sheetNames: string[];
+  activeSheet: string;
+  dateOrderUsed: "DMY" | "MDY";
   rawRowCount: number;
   cleanRowCount: number;
   columnCount: number;
@@ -87,6 +92,8 @@ const JUNK_STRINGS = new Set([
   "nan",
 ]);
 
+const CURRENCY_REGEX = /[₹$€£]/;
+
 function isJunk(val: unknown): boolean {
   if (val === null || val === undefined) return true;
   if (typeof val === "number") return Number.isNaN(val);
@@ -94,19 +101,39 @@ function isJunk(val: unknown): boolean {
   return JUNK_STRINGS.has(s);
 }
 
+export function extractCurrencySymbol(val: unknown): string | null {
+  if (typeof val !== "string") return null;
+  const m = val.match(CURRENCY_REGEX);
+  return m ? m[0] : null;
+}
+
 export function parseNumeric(val: unknown): number | null {
   if (typeof val === "number") return Number.isFinite(val) ? val : null;
   if (typeof val !== "string") return null;
   const trimmed = val.trim();
   if (!trimmed || JUNK_STRINGS.has(trimmed.toLowerCase())) return null;
-  // Strip currency symbols, commas, spaces, %
   const cleaned = trimmed.replace(/[₹$€£,\s%]/g, "");
   if (!/^[-+]?\d*\.?\d+$/.test(cleaned)) return null;
   const num = Number(cleaned);
   return Number.isFinite(num) ? num : null;
 }
 
-export function parseDateString(val: unknown): string | null {
+export function detectColumnDateOrder(values: unknown[]): "DMY" | "MDY" {
+  let dmyEvidence = 0;
+  let mdyEvidence = 0;
+  for (const val of values) {
+    if (typeof val !== "string") continue;
+    const m = val.trim().match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+    if (!m) continue;
+    const p1 = Number(m[1]);
+    const p2 = Number(m[2]);
+    if (p1 > 12 && p2 <= 12) dmyEvidence += 1;
+    else if (p2 > 12 && p1 <= 12) mdyEvidence += 1;
+  }
+  return mdyEvidence > dmyEvidence ? "MDY" : "DMY";
+}
+
+export function parseDateString(val: unknown, order: "DMY" | "MDY" = "DMY"): string | null {
   if (val instanceof Date && !Number.isNaN(val.getTime())) {
     return val.toISOString().slice(0, 10);
   }
@@ -114,7 +141,6 @@ export function parseDateString(val: unknown): string | null {
   const s = val.trim();
   if (!s || JUNK_STRINGS.has(s.toLowerCase())) return null;
 
-  // YYYY-MM-DD or YYYY/MM/DD
   const isoMatch = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$/);
   if (isoMatch) {
     const [, y, m, d] = isoMatch;
@@ -122,22 +148,32 @@ export function parseDateString(val: unknown): string | null {
     if (!Number.isNaN(dt.getTime())) return dt.toISOString().slice(0, 10);
   }
 
-  // DD/MM/YYYY or DD-MM-YYYY
-  const dmyMatch = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
-  if (dmyMatch) {
-    const [, p1, p2, y] = dmyMatch;
+  const slashMatch = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (slashMatch) {
+    const [, p1, p2, y] = slashMatch;
     const a = Number(p1);
     const b = Number(p2);
-    // If first part > 12 it's definitely DD/MM/YYYY; default to DD/MM/YYYY for business sheets
-    const day = a > 12 ? a : b > 12 ? b : a;
-    const month = a > 12 ? b : b > 12 ? a : b;
+    let day: number;
+    let month: number;
+    if (a > 12) {
+      day = a;
+      month = b;
+    } else if (b > 12) {
+      month = a;
+      day = b;
+    } else if (order === "MDY") {
+      month = a;
+      day = b;
+    } else {
+      day = a;
+      month = b;
+    }
     if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
       const dt = new Date(Date.UTC(Number(y), month - 1, day));
       if (!Number.isNaN(dt.getTime())) return dt.toISOString().slice(0, 10);
     }
   }
 
-  // Fallback for textual dates like "12 Dec 2026" or "Dec 12, 2026"
   if (/[a-zA-Z]{3}/.test(s)) {
     const parsed = Date.parse(s);
     if (!Number.isNaN(parsed)) {
@@ -148,7 +184,17 @@ export function parseDateString(val: unknown): string | null {
   return null;
 }
 
-export function parseSheetBuffer(fileName: string, buffer: ArrayBuffer | Uint8Array): Record<string, unknown>[] {
+export function getWorkbookSheetNames(fileName: string, buffer: ArrayBuffer | Uint8Array): string[] {
+  if (fileName.toLowerCase().endsWith(".json")) return ["Sheet1"];
+  const wb = XLSX.read(buffer, { type: "array", bookSheets: true });
+  return wb.SheetNames.length ? wb.SheetNames : ["Sheet1"];
+}
+
+export function parseSheetBuffer(
+  fileName: string,
+  buffer: ArrayBuffer | Uint8Array,
+  targetSheet?: string
+): { rows: Record<string, unknown>[]; sheetNames: string[]; activeSheet: string } {
   const lower = fileName.toLowerCase();
   if (lower.endsWith(".json")) {
     const text = new TextDecoder("utf-8").decode(buffer);
@@ -157,14 +203,20 @@ export function parseSheetBuffer(fileName: string, buffer: ArrayBuffer | Uint8Ar
       ? parsed
       : parsed?.records || parsed?.data || parsed?.rows || parsed?.items || [parsed];
     if (!Array.isArray(arr)) throw new Error("JSON must contain an array of records.");
-    return arr.filter((r): r is Record<string, unknown> => typeof r === "object" && r !== null);
+    return {
+      rows: arr.filter((r): r is Record<string, unknown> => typeof r === "object" && r !== null),
+      sheetNames: ["JSON"],
+      activeSheet: "JSON",
+    };
   }
 
   const wb = XLSX.read(buffer, { type: "array", cellDates: true });
-  const firstSheetName = wb.SheetNames[0];
-  if (!firstSheetName) return [];
-  const ws = wb.Sheets[firstSheetName];
-  return XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: null, raw: true });
+  const sheetNames = wb.SheetNames;
+  const activeSheet = targetSheet && sheetNames.includes(targetSheet) ? targetSheet : sheetNames[0];
+  if (!activeSheet) return { rows: [], sheetNames: [], activeSheet: "" };
+  const ws = wb.Sheets[activeSheet];
+  const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: null, raw: true });
+  return { rows, sheetNames, activeSheet };
 }
 
 function pickPreferredColumn(
@@ -182,13 +234,11 @@ function pickPreferredColumn(
   }
 
   if (type === "category") {
-    // Prefer categories with 2..30 unique values for clean charts
     const goodCard = candidates.find((c) => c.uniqueCount >= 2 && c.uniqueCount <= 30);
     if (goodCard) return goodCard.name;
   }
 
   if (type === "numeric") {
-    // Prefer non-ID numeric columns (ignore columns named id/zip/code/phone)
     const nonId = candidates.find((c) => !/(^id$|_id$|code|zip|phone|sku)/i.test(c.name));
     if (nonId) return nonId.name;
   }
@@ -209,13 +259,12 @@ export function computeBreakdowns(
   topPerformers: Record<string, string | number | null>[];
   insights: InsightItem[];
 } {
-  // 1. Time Series
   const timeMap = new Map<string, { primarySum: number; secondarySum: number; count: number }>();
   if (selectedDate) {
     for (const row of cleanedRows) {
       const d = row[selectedDate];
       if (typeof d !== "string" || d.length < 7) continue;
-      const period = d.slice(0, 7); // YYYY-MM
+      const period = d.slice(0, 7);
       const pVal = selectedMetric && typeof row[selectedMetric] === "number" ? (row[selectedMetric] as number) : 0;
       const sVal =
         selectedSecondaryMetric && typeof row[selectedSecondaryMetric] === "number"
@@ -237,7 +286,6 @@ export function computeBreakdowns(
       count: v.count,
     }));
 
-  // 2. Category Breakdown
   const catMap = new Map<string, { value: number; secondaryValue: number; count: number }>();
   let totalMetricSum = 0;
   if (selectedCategory) {
@@ -268,7 +316,6 @@ export function computeBreakdowns(
     .sort((a, b) => b.value - a.value)
     .slice(0, 10);
 
-  // 3. Top Performers
   const topPerformers = selectedMetric
     ? [...cleanedRows]
         .filter((r) => typeof r[selectedMetric] === "number")
@@ -276,8 +323,19 @@ export function computeBreakdowns(
         .slice(0, 10)
     : cleanedRows.slice(0, 10);
 
-  // 4. Deep Business Insights
   const insights: InsightItem[] = [];
+
+  // Mixed currency warning
+  for (const col of columns) {
+    if (col.currenciesDetected && col.currenciesDetected.length > 1) {
+      insights.push({
+        title: `Mixed Currencies Detected in ${col.name}`,
+        detail: `Column '${col.name}' mixes ${col.currenciesDetected.join(" & ")}. Totals may combine different currencies without exchange-rate conversion.`,
+        type: "warning",
+      });
+    }
+  }
+
   if (categoryBreakdown.length > 0 && selectedCategory) {
     const top = categoryBreakdown[0];
     const metricLabel = selectedMetric || "records";
@@ -336,13 +394,20 @@ export function computeBreakdowns(
   return { timeSeries, categoryBreakdown, topPerformers, insights };
 }
 
-export function cleanAndAnalyzeSheet(fileName: string, rawRows: Record<string, unknown>[]): SheetAnalysisResult {
+export function cleanAndAnalyzeSheet(
+  fileName: string,
+  rawRows: Record<string, unknown>[],
+  options: {
+    dateOrder?: DateOrderPreference;
+    sheetNames?: string[];
+    activeSheet?: string;
+  } = {}
+): SheetAnalysisResult {
   const rawRowCount = rawRows.length;
   if (rawRowCount === 0) {
     throw new Error("The uploaded sheet has no data rows.");
   }
 
-  // Collect all headers preserving order
   const headerSet = new Set<string>();
   for (const r of rawRows) {
     for (const k of Object.keys(r)) {
@@ -386,9 +451,9 @@ export function cleanAndAnalyzeSheet(fileName: string, rawRows: Record<string, u
     intermediateRows.push(cleanedObj);
   }
 
-  // Profile each column and normalize values to detected types
   const columns: ColumnProfile[] = [];
   const colValuesMap = new Map<string, (string | number | null)[]>();
+  let dateOrderUsed: "DMY" | "MDY" = options.dateOrder === "MDY" ? "MDY" : "DMY";
 
   for (const h of headers) {
     const rawVals = intermediateRows.map((r) => r[h]);
@@ -399,7 +464,11 @@ export function cleanAndAnalyzeSheet(fileName: string, rawRows: Record<string, u
     const numericParsed = nonNull.map(parseNumeric);
     const numMatches = numericParsed.filter((v) => v !== null).length;
 
-    const dateParsed = nonNull.map(parseDateString);
+    const colDateOrder =
+      options.dateOrder && options.dateOrder !== "auto"
+        ? options.dateOrder
+        : detectColumnDateOrder(nonNull);
+    const dateParsed = nonNull.map((v) => parseDateString(v, colDateOrder));
     const dateMatches = dateParsed.filter((v) => v !== null).length;
 
     let colType: ColumnType = "text";
@@ -407,6 +476,7 @@ export function cleanAndAnalyzeSheet(fileName: string, rawRows: Record<string, u
       colType = "numeric";
     } else if (nonNullCount > 0 && dateMatches / nonNullCount >= 0.75) {
       colType = "date";
+      dateOrderUsed = colDateOrder;
     } else {
       const uniqueStrs = new Set(nonNull.map((v) => String(v)));
       if (uniqueStrs.size <= Math.max(25, Math.floor(intermediateRows.length * 0.45))) {
@@ -414,10 +484,15 @@ export function cleanAndAnalyzeSheet(fileName: string, rawRows: Record<string, u
       }
     }
 
+    const currencies = new Set<string>();
     const normalizedCol: (string | number | null)[] = rawVals.map((v) => {
       if (v === null || v === undefined) return null;
-      if (colType === "numeric") return parseNumeric(v);
-      if (colType === "date") return parseDateString(v) ?? String(v);
+      if (colType === "numeric") {
+        const sym = extractCurrencySymbol(v);
+        if (sym) currencies.add(sym);
+        return parseNumeric(v);
+      }
+      if (colType === "date") return parseDateString(v, colDateOrder) ?? String(v);
       return String(v);
     });
     colValuesMap.set(h, normalizedCol);
@@ -429,6 +504,7 @@ export function cleanAndAnalyzeSheet(fileName: string, rawRows: Record<string, u
       nonNullCount,
       nullCount,
       uniqueCount,
+      ...(currencies.size > 0 ? { currenciesDetected: Array.from(currencies) } : {}),
     };
 
     if (colType === "numeric") {
@@ -526,7 +602,6 @@ export function cleanAndAnalyzeSheet(fileName: string, rawRows: Record<string, u
     selectedDate
   );
 
-  // Prepend data cleanup insight
   insights.unshift({
     title: "Sheet Auto-Cleaned & Validated",
     detail: `Processed ${rawRowCount.toLocaleString()} rows across ${headers.length} columns. Removed ${duplicatesRemoved} duplicate(s), normalized ${nullsCleaned} junk/null cell(s). Data completeness: ${qualityScore}%.`,
@@ -535,6 +610,9 @@ export function cleanAndAnalyzeSheet(fileName: string, rawRows: Record<string, u
 
   return {
     fileName,
+    sheetNames: options.sheetNames || ["Sheet1"],
+    activeSheet: options.activeSheet || (options.sheetNames?.[0] ?? "Sheet1"),
+    dateOrderUsed,
     rawRowCount,
     cleanRowCount: cleanedRows.length,
     columnCount: headers.length,
