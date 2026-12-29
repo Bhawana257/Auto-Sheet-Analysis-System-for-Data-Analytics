@@ -144,7 +144,7 @@ export default function HomePage() {
             </div>
             <div>
               <h1 className="text-lg font-bold text-slate-900 leading-tight">
-                SheetPulse AI — Deep Business Sheet Analyzer
+                Auto Sheet Analysis System
               </h1>
               <p className="text-xs text-slate-500">
                 Drop any business sheet (.xlsx, .csv, .tsv, .json) for auto-cleaning, deep breakdown &amp; visual insights

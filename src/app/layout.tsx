@@ -2,9 +2,9 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "SheetPulse AI — Deep Business Sheet Analyzer",
+  title: "Auto Sheet Analysis System",
   description:
-    "Upload any business sheet (Excel, CSV, TSV, JSON) for instant cleaning, column-by-column deep breakdown, visual graphs, and actionable growth insights.",
+    "Upload any business sheet (Excel, CSV, TSV, JSON) for automatic cleaning, deep column breakdown, visual graphs, and actionable growth insights.",
 };
 
 export default function RootLayout({
